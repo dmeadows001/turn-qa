@@ -102,6 +102,13 @@ export default function Capture() {
           return;
         }
 
+        // Return only to the explicitly supported internal destination.
+        const returnTo = new URLSearchParams(window.location.search).get('returnTo');
+        if (returnTo === '/cleaner/turns') {
+          window.location.replace('/cleaner/turns');
+          return;
+        }
+
         // Load properties
         const p = await fetch('/api/cleaner/properties', {
           method: 'POST',
@@ -177,6 +184,11 @@ export default function Capture() {
       });
       const j = await r.json();
       if (!r.ok) throw new Error(j.error || 'Verify failed');
+      // Return to My Turns after successful OTP authentication.
+      if (new URLSearchParams(window.location.search).get('returnTo') === '/cleaner/turns') {
+        window.location.replace('/cleaner/turns');
+        return;
+      }
       // Preserve a requested turn or tab after OTP authentication.
       const params = new URLSearchParams(window.location.search);
       if (!params.get('turn') && !params.get('tab')) params.set('tab', 'start');
