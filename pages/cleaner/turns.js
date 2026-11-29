@@ -1,6 +1,5 @@
 // pages/cleaner/turns.js
 import { useEffect, useState } from 'react';
-import { useRouter } from 'next/router';
 import ChromeDark from '../../components/ChromeDark';
 import CleanerMenu from '../../components/CleanerMenu';
 import { ui } from '../../lib/theme';
@@ -244,16 +243,8 @@ function TurnCard({ turn }) {
 }
 
 export default function CleanerTurns() {
-  const router = useRouter();
-
-  const qPhone =
-    typeof router.query.phone === 'string'
-      ? router.query.phone.trim()
-      : '';
-
-  const [phone, setPhone] = useState(qPhone || '');
   const [rows, setRows] = useState([]);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [err, setErr] = useState('');
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
@@ -296,64 +287,46 @@ export default function CleanerTurns() {
   const visibleRows = filteredRows.slice(0, visibleCount);
 
 
+  const [retry, setRetry] = useState(0);
+
   useEffect(() => {
-    if (qPhone) {
-      setPhone(qPhone);
-      return;
-    }
+    const controller = new AbortController();
+    let active = true;
 
-    try {
-      const v = window.localStorage.getItem('turnqa_phone');
-      if (v && v.trim()) {
-        setPhone(current => current || v.trim());
-      }
-    } catch {}
-  }, [qPhone]);
-
-  async function load() {
-    if (!phone.trim()) {
+    async function load() {
+      setLoading(true);
+      setErr('');
       setRows([]);
-      return;
-    }
-
-    setLoading(true);
-    setErr('');
-
-    try {
-      const u = new URL(
-        '/api/list-cleaner-turns',
-        window.location.origin
-      );
-
-      u.searchParams.set('phone', phone.trim());
-
-      const r = await fetch(u.toString());
-      const j = await r.json();
-
-      if (!r.ok) {
-        throw new Error(j.error || 'Load failed');
-      }
-
-      setRows(j.rows || []);
-      setVisibleCount(15);
-
       try {
-        window.localStorage.setItem(
-          'turnqa_phone',
-          phone.trim()
-        );
-      } catch {}
-    } catch (e) {
-      setErr(e.message || 'Failed to load');
-    } finally {
-      setLoading(false);
+        const r = await fetch('/api/list-cleaner-turns', {
+          credentials: 'same-origin',
+          cache: 'no-store',
+          signal: controller.signal,
+        });
+        if (!active) return;
+        if (r.status === 401) {
+          window.location.replace('/capture?returnTo=%2Fcleaner%2Fturns');
+          return;
+        }
+        const j = await r.json();
+        if (!active) return;
+        if (!r.ok) throw new Error(j.error || 'Load failed');
+        setRows(Array.isArray(j.rows) ? j.rows : []);
+        setVisibleCount(15);
+        setLoading(false);
+      } catch (e) {
+        if (!active || e.name === 'AbortError') return;
+        setErr(e.message || 'Failed to load');
+        setLoading(false);
+      }
     }
-  }
 
-  useEffect(() => {
-    if (phone) load();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [phone]);
+    load();
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [retry]);
 
   return (
     <ChromeDark title="My turns" headerAction={<CleanerMenu />}>
@@ -397,43 +370,6 @@ export default function CleanerTurns() {
             and review submitted jobs.
           </p>
 
-          <div
-            style={{
-              marginTop: 16,
-              display: 'flex',
-              flexWrap: 'wrap',
-              gap: 8,
-              minWidth: 0,
-            }}
-          >
-            <input
-              type="tel"
-              value={phone}
-              onChange={e => setPhone(e.target.value)}
-              placeholder="Your phone number"
-              style={{
-                ...ui.input,
-                flex: '1 1 190px',
-                width: '100%',
-                minWidth: 0,
-                boxSizing: 'border-box',
-              }}
-            />
-
-            <button
-              onClick={load}
-              disabled={loading}
-              style={{
-                ...ui.btnPrimary,
-                flex: '1 1 90px',
-                minHeight: 46,
-                cursor: loading ? 'wait' : 'pointer',
-              }}
-            >
-              {loading ? 'Loading…' : 'Load Turns'}
-            </button>
-          </div>
-
           {err && (
             <div
               role="alert"
@@ -444,6 +380,13 @@ export default function CleanerTurns() {
               }}
             >
               {err}
+              <button
+                type="button"
+                onClick={() => setRetry(n => n + 1)}
+                style={{ ...ui.btnPrimary, marginTop: 12, display: 'block', minHeight: 46 }}
+              >
+                Try again
+              </button>
             </div>
           )}
         </div>
@@ -515,10 +458,8 @@ export default function CleanerTurns() {
           )}
           {loading ? (
             <div>Loading turns…</div>
-          ) : !phone ? (
-            <div style={ui.muted}>
-              Enter your phone number to see your turnovers.
-            </div>
+          ) : err ? (
+            <div style={ui.muted}>Unable to load turns. Please try again.</div>
           ) : rows.length === 0 ? (
             <div style={ui.muted}>
               No turns found.
