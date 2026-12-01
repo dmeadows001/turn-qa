@@ -25,6 +25,7 @@ async function fetchTurn(turnId) {
   if (!r.ok) {
     const err = new Error(j.error || 'get-turn failed');
     err.code = j.code || null;
+    err.status = r.status;
     throw err;
   }
 
@@ -38,6 +39,7 @@ async function fetchPhotos(turnId) {
   if (!r.ok) {
   const err = new Error(j.error || 'list-turn-photos failed');
   err.code = j.code || null;
+    err.status = r.status;
   throw err;
 }
 
@@ -66,11 +68,15 @@ async function fetchFindings(turnId) {
   try {
     const headers = await authHeadersAsync();
     const r = await fetch(`/api/turns/${turnId}/findings`, { headers });
-    if (!r.ok) return [];
+    if (!r.ok) {
+      const error = new Error('Could not load findings');
+      error.status = r.status;
+      throw error;
+    }
     const j = await r.json().catch(() => ({}));
     return Array.isArray(j.findings) ? j.findings : [];
-  } catch {
-    return [];
+  } catch (e) {
+    throw e;
   }
 }
 
@@ -79,7 +85,12 @@ async function fetchTemplate(turnId) {
     const headers = await authHeadersAsync();
     const r = await fetch(`/api/turn-template?turnId=${turnId}`, { headers });
     const j = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(j.error || 'turn-template failed');
+    if (!r.ok) {
+      const error = new Error(j.error || 'turn-template failed');
+      error.status = r.status;
+      error.code = j.code;
+      throw error;
+    }
 
     const shots = Array.isArray(j.shots) ? j.shots : [];
     return shots.map((s) => ({
@@ -89,8 +100,7 @@ async function fetchTemplate(turnId) {
       min_count: s.min_count || 0,
     }));
   } catch (e) {
-    console.warn('[review] fetchTemplate failed:', e?.message || e);
-    return [];
+    throw e;
   }
 }
 
@@ -861,6 +871,9 @@ export default function Review() {
   const [templateShots, setTemplateShots] = useState([]);
   const [loading, setLoading] = useState(true);
   const [loadErr, setLoadErr] = useState('');
+  const [loadStatus, setLoadStatus] = useState(null);
+  const [loadedKey, setLoadedKey] = useState(null);
+  const reviewKey = `${turnId}:${isManagerMode}`;
 
   // Top-level summary note (Option B)
   const [summaryNote, setSummaryNote] = useState({ original: '', translated: '', sourceLang: 'en', targetLang: 'es' });
@@ -900,11 +913,22 @@ export default function Review() {
 
   useEffect(() => {
     if (!turnId) return;
+    let cancelled = false;
     (async () => {
       setLoading(true);
+      setLoadedKey(null);
+      setLoadStatus(null);
       setLoadErr('');
+      setTurn(null);
+      setPhotos([]);
+      setHistoryOpen(false);
+      setHistoryItems([]);
       try {
-        const [t, ph, ts] = await Promise.all([fetchTurn(turnId), fetchPhotos(turnId), fetchTemplate(turnId)]);
+        const t = await fetchTurn(turnId);
+        if (cancelled) return;
+        if (!t || String(t.id) !== String(turnId)) throw new Error('Invalid turn response');
+        const [ph, ts] = await Promise.all([fetchPhotos(turnId), fetchTemplate(turnId)]);
+        if (cancelled) return;
         setTurn(t);
         setStatus(t && t.status ? t.status : 'in_progress');
         setTemplateShots(ts);
@@ -934,27 +958,37 @@ export default function Review() {
         // Active findings describe outstanding tasks, NOT a new manager selection.
         // Never pre-select old findings: doing so would re-reject accepted corrections.
         const f = await fetchFindings(turnId);
+        if (cancelled) return;
         setActiveFindings(f);
         const decisionHeaders = await authHeadersAsync();
         const decisionResponse = await fetch(`/api/turns/${turnId}/correction-decision`, { headers: decisionHeaders });
-        if (!decisionResponse.ok) throw new Error('Could not load correction decisions');
+        if (!decisionResponse.ok) {
+          const error = new Error('Could not load correction decisions');
+          error.status = decisionResponse.status;
+          throw error;
+        }
         const decisionData = await decisionResponse.json();
+        if (cancelled) return;
         setCorrectionDecisions(decisionData.decisions || []);
         setFindingsByKey(Object.fromEntries(f.filter(x => x.path).map(x => [x.path, x])));
         setSelectedKeys(new Set());
         setNotesByKey({});
         setViewFullTurn(false);
-            } catch (e) {
-        if (e?.code === 'BILLING_REQUIRED' && isManagerMode) {
+        setLoadedKey(reviewKey);
+      } catch (e) {
+        if (cancelled) return;
+        setLoadStatus(e?.status || null);
+        setLoadErr(e?.message || 'load failed');
+        if ((e?.code === 'BILLING_REQUIRED' || e?.status === 402) && isManagerMode) {
           router.replace('/billing');
           return;
         }
 
-        setLoadErr(e?.message || 'load failed');
       } finally {
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
     })();
+    return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [turnId, isManagerMode]);
 
@@ -1471,6 +1505,25 @@ export default function Review() {
       <ChromeDark title="Turn Review">
         <section style={ui.sectionGrid}>
           <div style={ui.card}>Loading…</div>
+        </section>
+      </ChromeDark>
+    );
+  }
+
+  if (loadErr || loading || loadedKey !== reviewKey || !turn) {
+    const denied = loadStatus === 403 || loadStatus === 404;
+    const signIn = loadStatus === 401;
+    const failed = !!loadErr;
+    const destination = isManagerMode ? '/managers/turns' : '/cleaner/turns';
+    return (
+      <ChromeDark title="Turn Review">
+        <section style={ui.sectionGrid}>
+          <div style={{ ...ui.card, maxWidth: 560, margin: '40px auto', textAlign: 'center', padding: 28 }} role={failed ? 'alert' : 'status'}>
+            <h2>{failed ? (denied ? 'Access denied' : signIn ? 'Sign in required' : 'Unable to load turnover') : 'Loading turnover…'}</h2>
+            <p style={ui.subtle}>{failed ? (denied ? 'You do not have permission to access this turnover.' : signIn ? 'Please sign in again to continue.' : 'The turnover could not be loaded. Please try again.') : 'Please wait while we load your turnover.'}</p>
+            {failed && <button type="button" style={ui.btnPrimary} onClick={() => router.push(signIn ? (isManagerMode ? '/login' : '/capture') : destination)}>{signIn ? 'Sign in' : '← Back to My Turns'}</button>}
+            {failed && !denied && !signIn && <button type="button" style={{ ...ui.btnSecondary, marginLeft: 8 }} onClick={() => window.location.reload()}>Try again</button>}
+          </div>
         </section>
       </ChromeDark>
     );
