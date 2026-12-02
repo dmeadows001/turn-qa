@@ -246,6 +246,57 @@ export default function TemplateBuilder() {
 
   // one hidden file input per shot for reference uploads
   const refInputs = useRef({});
+  const [pendingRefs, setPendingRefs] = useState({});
+  const refJobs = useRef(new Map());
+  const refLocks = useRef(new Set());
+  const localPreviews = useRef(new Map());
+  useEffect(() => {
+    const warn = e => { if (refJobs.current.size) { e.preventDefault(); e.returnValue = ''; } };
+    const routeWarn = () => {
+      if (refJobs.current.size && !window.confirm('Reference photos are not saved yet. Leave this page?')) {
+        router.events.emit('routeChangeError');
+        throw new Error('Navigation cancelled');
+      }
+    };
+    window.addEventListener('beforeunload', warn);
+    router.events.on('routeChangeStart', routeWarn);
+    return () => {
+      window.removeEventListener('beforeunload', warn);
+      router.events.off('routeChangeStart', routeWarn);
+      localPreviews.current.forEach(url => URL.revokeObjectURL(url));
+    };
+  }, [router]);
+
+  function patchRef(id, changes) {
+    setPendingRefs(prev => ({ ...prev, [id]: { ...prev[id], ...changes } }));
+  }
+  function clearRef(id, keepPreview = false) {
+    refJobs.current.delete(id);
+    if (!keepPreview) {
+      URL.revokeObjectURL(localPreviews.current.get(id));
+      localPreviews.current.delete(id);
+    }
+    setPendingRefs(prev => { const next = { ...prev }; delete next[id]; return next; });
+  }
+  function uploadReferenceOriginal(target, file, id) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('PUT', target.signedUploadUrl, true);
+      xhr.setRequestHeader('x-upsert', 'false');
+      xhr.timeout = 180000;
+      xhr.upload.onprogress = e => {
+        if (e.lengthComputable && e.total) patchRef(id, { percent: Math.min(99, Math.round(e.loaded / e.total * 100)) });
+      };
+      xhr.onload = () => xhr.status >= 200 && xhr.status < 300 ? resolve() : reject(new Error(`Upload failed (${xhr.status})`));
+      xhr.onerror = () => reject(new Error('Network upload failed'));
+      xhr.ontimeout = () => reject(new Error('Upload timed out'));
+      xhr.onabort = () => reject(new Error('Upload cancelled'));
+      const body = new FormData();
+      body.append('cacheControl', '3600');
+      body.append('', file);
+      xhr.send(body);
+    });
+  }
 
   // drag state
   const [draggingId, setDraggingId] = useState(null);
@@ -608,6 +659,7 @@ export default function TemplateBuilder() {
   }
 
   async function deleteShot(id) {
+    if (refLocks.current.has(id) || [...refJobs.current.values()].some(j => j.shotId === id)) return;
     try {
       setShots((prev) => prev.filter((s) => s.id !== id));
       const { error } = await supabase
@@ -636,38 +688,55 @@ export default function TemplateBuilder() {
     return result;
   }
 
-  async function handleRefFileChange(shot, event) {
+  function handleRefFileChange(shot, event) {
     const file = event.target.files?.[0];
-    if (!file) return;
+    event.target.value = '';
+    if (!file || refLocks.current.has(shot.id) || [...refJobs.current.values()].some(j => j.shotId === shot.id)) return;
+    const id = crypto.randomUUID();
+    const preview = URL.createObjectURL(file);
+    localPreviews.current.set(id, preview);
+    refJobs.current.set(id, { shotId: shot.id, file, preview });
+    patchRef(id, { shotId: shot.id, preview, status: 'Preparing upload', percent: 0 });
+    void startReferenceUpload(id);
+  }
+
+  async function startReferenceUpload(id) {
+    const job = refJobs.current.get(id);
+    if (!job || refLocks.current.has(job.shotId)) return;
+    const { shotId, file, preview } = job;
+    refLocks.current.add(shotId);
+    patchRef(id, { status: 'Preparing upload', percent: 0, error: '' });
     try {
-      setMsg('');
-      const { bucket, original, thumbnail } = await referenceAction('authorize', shot.id, { filename: file.name });
-      const { error: uploadErr } = await supabase.storage.from(bucket)
-        .uploadToSignedUrl(original.path, original.token, file, { cacheControl: '3600', contentType: file.type || 'application/octet-stream', upsert: false });
-      if (uploadErr) throw uploadErr;
-      if (thumbnail) {
+      if (!job.target) job.target = await referenceAction('authorize', shotId, { filename: file.name });
+      const { bucket, original, thumbnail } = job.target;
+      if (!job.uploaded) {
+        patchRef(id, { status: 'Uploading' });
+        try { await uploadReferenceOriginal(original, file, id); }
+        catch (error) { job.target = null; throw error; }
+        job.uploaded = true;
+      }
+      patchRef(id, { status: 'Saving photo', percent: 99 });
+      const result = await referenceAction('register', shotId, { path: original.path });
+      setThumbByPath(prev => ({ ...prev, [original.path]: preview }));
+      setShots(prev => prev.map(s => s.id === shotId ? { ...s, reference_paths: result.reference_paths } : s));
+      clearRef(id, true);
+      setMsg('Reference photo added.');
+      // Optional thumbnail must not delay the original or its registration.
+      if (thumbnail) void (async () => {
         try {
           const blob = await createReferenceThumbnail(file);
-          const { error } = await supabase.storage.from(bucket)
-            .uploadToSignedUrl(thumbnail.path, thumbnail.token, blob, { contentType: 'image/jpeg', cacheControl: '3600', upsert: false });
+          const { error } = await supabase.storage.from(bucket).uploadToSignedUrl(thumbnail.path, thumbnail.token, blob, { contentType: 'image/jpeg', cacheControl: '3600', upsert: false });
           if (error) throw error;
-        } catch (error) {
-          console.warn('Reference thumbnail upload failed:', error);
-        }
-      }
-      const result = await referenceAction('register', shot.id, { path: original.path });
-      setShots(prev => prev.map(s => s.id === shot.id ? { ...s, reference_paths: result.reference_paths } : s));
-      setMsg('Reference photo added.');
-      setTimeout(() => setMsg(''), 1200);
-    } catch (e) {
-      console.error(e);
-      setMsg(e.message || 'Failed to add reference photo');
-    } finally {
-      if (event?.target) event.target.value = '';
-    }
+        } catch (error) { console.warn('Reference thumbnail upload failed:', error); }
+      })();
+    } catch (error) {
+      patchRef(id, { status: 'Failed', error: error.message || 'Upload failed' });
+    } finally { refLocks.current.delete(shotId); }
   }
 
   async function handleDeleteRefPhoto(shotId, pathToRemove) {
+    if (refLocks.current.has(shotId)) return;
+    refLocks.current.add(shotId);
     try {
       const result = await referenceAction('delete', shotId, { path: pathToRemove });
       setShots(prev => prev.map(s => s.id === shotId ? { ...s, reference_paths: result.reference_paths } : s));
@@ -681,7 +750,7 @@ export default function TemplateBuilder() {
     } catch (e) {
       console.error(e);
       setMsg(e.message || 'Failed to delete reference photo');
-    }
+    } finally { refLocks.current.delete(shotId); }
   }
 
   // -------------- Render --------------
@@ -828,6 +897,8 @@ export default function TemplateBuilder() {
                 const refCount = Array.isArray(s.reference_paths)
                   ? s.reference_paths.length
                   : 0;
+                const pending = Object.entries(pendingRefs).filter(([, p]) => p.shotId === s.id);
+                const busy = pending.length > 0;
                 const isDragging = draggingId === s.id;
                 const isCollapsed = !!collapsedCards[s.id];
                 const areaName = AREAS.find(([key]) => key === s.area_key)?.[1] || 'General';
@@ -851,7 +922,7 @@ export default function TemplateBuilder() {
                         <span draggable onDragStart={() => handleDragStart(s.id)} onDragEnd={handleDragEnd} title="Drag to reorder" style={{ cursor: 'grab', color: '#94a3b8', fontSize: 22, touchAction: 'none', flexShrink: 0 }}>⋮⋮</span>
                         <div style={{ minWidth: 0 }}>
                           <div style={{ fontWeight: 700, color: '#e2e8f0', overflowWrap: 'anywhere' }}>{areaName} — {s.label || 'Unnamed photo request'}</div>
-                          <div style={{ ...ui.subtle, marginTop: 4 }}>{s.min_count || 1} required photo{(s.min_count || 1) === 1 ? '' : 's'} · {refCount} reference photo{refCount === 1 ? '' : 's'}</div>
+                          <div style={{ ...ui.subtle, marginTop: 4 }}>{s.min_count || 1} required photo{(s.min_count || 1) === 1 ? '' : 's'} · {refCount} reference photo{refCount === 1 ? '' : 's'}{busy ? ' · Photo pending' : ''}</div>
                         </div>
                       </div>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
@@ -984,6 +1055,7 @@ export default function TemplateBuilder() {
         
                                 <button
                                   type="button"
+                                  disabled={busy}
                                   onClick={() => handleDeleteRefPhoto(s.id, path)}
                                   style={{
                                     position: 'absolute',
@@ -1012,6 +1084,19 @@ export default function TemplateBuilder() {
                         </div>
                       )}
         
+                      {pending.map(([id, p]) => (
+                        <div key={id} style={{ display: 'flex', gap: 12, alignItems: 'center', marginBottom: 12, maxWidth: 400 }}>
+                          <img src={p.preview} alt="New reference preview" style={{ width: 82, height: 82, objectFit: 'cover', borderRadius: 9 }} />
+                          <div style={{ flex: 1, minWidth: 0 }} aria-live="polite">
+                            <div style={{ fontSize: 13, color: p.status === 'Failed' ? '#fca5a5' : '#cbd5e1' }}>{p.status}{p.status === 'Uploading' ? ` ${p.percent}%` : '…'}</div>
+                            {p.status !== 'Failed' ? <progress max={100} value={p.percent} style={{ width: '100%', accentColor: '#0ea5e9' }} /> : <>
+                              <div style={{ fontSize: 12, color: '#fca5a5', overflowWrap: 'anywhere' }}>{p.error}</div>
+                              <button type="button" style={ui.btnSecondary} onClick={() => startReferenceUpload(id)}>Retry</button>{' '}
+                              <button type="button" style={ui.btnSecondary} onClick={() => clearRef(id)}>Dismiss</button>
+                            </>}
+                          </div>
+                        </div>
+                      ))}
                       <input
                         type="file"
                         accept="image/*"
@@ -1023,6 +1108,7 @@ export default function TemplateBuilder() {
                       <button
                         type="button"
                         style={{ ...ui.btnSecondary, maxWidth: '100%', whiteSpace: 'normal' }}
+                        disabled={busy}
                         onClick={() => refInputs.current[s.id]?.click()}
                       >
                         + Add reference photo
@@ -1040,6 +1126,7 @@ export default function TemplateBuilder() {
                     >
                       <button
                         type="button"
+                        disabled={busy}
                         onClick={() => deleteShot(s.id)}
                         style={{
                           ...ui.btnSecondary,
