@@ -1,7 +1,5 @@
 // pages/api/delete-turn-photo.js
-// Conservative deletion policy: registered correction photos are immutable.
-// This prevents an earlier submitted correction from being deleted during
-// a subsequent needs_fix round. Draft tracking requires server-side metadata.
+// Registered correction photos are immutable.
 import { supabaseAdmin as _admin } from '@/lib/supabaseAdmin';
 import { readCleanerSession } from '@/lib/session';
 
@@ -20,10 +18,7 @@ function getBearerToken(req) {
 
 async function getCleanerId(req) {
   const token = getBearerToken(req);
-  if (!token) {
-    const session = readCleanerSession(req);
-    return session?.cleaner_id || null;
-  }
+  if (!token) return readCleanerSession(req)?.cleaner_id || null;
   const { data, error } = await admin.auth.getUser(token);
   if (error || !data?.user?.id) return null;
   const { data: cleaner, error: cleanerError } = await admin
@@ -40,12 +35,18 @@ function validPath(path, turnId) {
     !/[\\?#]/.test(path);
 }
 
+async function loadTurn(turnId) {
+  const { data, error } = await admin.from('turns')
+    .select('id, cleaner_id, status').eq('id', turnId).maybeSingle();
+  if (error) throw error;
+  return data;
+}
+
 export default async function handler(req, res) {
   if (req.method !== 'POST') {
     res.setHeader('Allow', ['POST']);
     return res.status(405).json({ error: 'Method not allowed' });
   }
-
   try {
     const body = typeof req.body === 'string' ? JSON.parse(req.body) : (req.body || {});
     const turnId = String(body.turnId || body.turn_id || '').trim();
@@ -53,48 +54,48 @@ export default async function handler(req, res) {
     if (!validUuid(turnId) || !validPath(path, turnId)) {
       return res.status(400).json({ error: 'Invalid turn ID or photo path' });
     }
-
     const cleanerId = await getCleanerId(req);
     if (!cleanerId) return res.status(401).json({ error: 'Cleaner authentication required' });
-
-    const { data: turn, error: turnError } = await admin
-      .from('turns').select('id, cleaner_id, status')
-      .eq('id', turnId).maybeSingle();
-    if (turnError) throw turnError;
+    const turn = await loadTurn(turnId);
     if (!turn) return res.status(404).json({ error: 'Turn not found' });
     if (String(turn.cleaner_id) !== String(cleanerId)) {
       return res.status(403).json({ error: 'Not authorized to delete this turn photo' });
     }
-
     const { data: photo, error: photoError } = await admin
       .from('turn_photos').select('id, storage_path, is_fix')
       .eq('turn_id', turnId).eq('storage_path', path).maybeSingle();
     if (photoError) throw photoError;
     if (!photo) return res.status(404).json({ error: 'Registered photo not found' });
-
-    // CRITICAL: needs_fix does NOT identify the current correction round.
-    // An is_fix photo may have been submitted in a prior round. Never delete it.
     if (turn.status !== 'in_progress' || photo.is_fix === true) {
       return res.status(409).json({
         error: 'Submitted or correction photos are protected. Add another correction photo instead.',
       });
     }
-
-    // Delete the DB record first. If Storage removal fails, the unreferenced
-    // object remains, but it cannot reappear in the turn's photo listing.
+    // Recheck immediately before deletion. This narrows, but does not eliminate,
+    // the race with submission. Full protection requires a transactional RPC.
+    const current = await loadTurn(turnId);
+    if (!current || String(current.cleaner_id) !== String(cleanerId)) {
+      return res.status(403).json({ error: 'Not authorized to delete this turn photo' });
+    }
+    if (current.status !== 'in_progress') {
+      return res.status(409).json({ error: 'Submitted or correction photos are protected. Add another correction photo instead.' });
+    }
+    // Match the original record and prevent deletion if it became a correction.
     const { data: deleted, error: deleteError } = await admin
       .from('turn_photos').delete()
-      .eq('id', photo.id).eq('turn_id', turnId)
-      .select('id');
+      .eq('id', photo.id).eq('turn_id', turnId).eq('storage_path', path)
+      .or('is_fix.eq.false,is_fix.is.null').select('id');
     if (deleteError) throw deleteError;
     if (!deleted?.length) return res.status(409).json({ error: 'Photo changed; refresh and retry' });
 
-    const { error: storageError } = await admin.storage.from(BUCKET).remove([path]);
-    if (storageError) {
-      console.error('[delete-turn-photo] orphaned storage object', { path, storageError });
-      return res.status(200).json({
-        ok: true, deleted: true, storageCleanupPending: true,
-      });
+    // Thumbnails mirror original paths. Missing thumbnails are allowed.
+    const thumbnailPath = `turn-thumbs/${path.slice('turns/'.length)}`;
+    try {
+      const { error: storageError } = await admin.storage.from(BUCKET).remove([path, thumbnailPath]);
+      if (storageError) throw storageError;
+    } catch (storageError) {
+      console.error('[delete-turn-photo] storage cleanup pending', { path, thumbnailPath, storageError });
+      return res.status(200).json({ ok: true, deleted: true, storageCleanupPending: true });
     }
     return res.status(200).json({ ok: true, deleted: true });
   } catch (error) {
