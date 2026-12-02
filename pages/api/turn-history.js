@@ -1,5 +1,4 @@
 // pages/api/turn-history.js
-import { createClient } from '@supabase/supabase-js';
 import { supabaseAdmin as _admin } from '@/lib/supabaseAdmin';
 import { readCleanerSession } from '@/lib/session';
 
@@ -9,18 +8,6 @@ function getBearerToken(req) {
   const h = req.headers.authorization || '';
   const m = h.match(/^Bearer\s+(.+)$/i);
   return m ? m[1].trim() : null;
-}
-
-// Create a Supabase client that enforces RLS via the caller's JWT
-function createRlsClient(token) {
-  const url = process.env.NEXT_PUBLIC_SUPABASE_URL || process.env.SUPABASE_URL;
-  const anon = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
-  if (!url || !anon) throw new Error('Missing SUPABASE url/anon key');
-
-  return createClient(url, anon, {
-    auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
-    global: { headers: { Authorization: `Bearer ${token}` } },
-  });
 }
 
 async function resolveRoleFromBearer(token) {
@@ -51,31 +38,20 @@ async function authorizeForTurn({ turnId, managerId, cleanerId }) {
 
   if (tErr || !turn) return { ok: false, error: 'Turn not found' };
 
-  // Manager owns the turn
-  if (managerId && turn.manager_id === managerId) return { ok: true, turn, mode: 'manager' };
-
-  // Cleaner assigned directly on the turn
-  if (cleanerId && turn.cleaner_id === cleanerId) return { ok: true, turn, mode: 'cleaner' };
-
-  // Cleaner assigned to property (support either cleaner_properties or property_cleaners)
-  if (cleanerId && turn.property_id) {
-    const [a, b] = await Promise.all([
-      admin
-        .from('cleaner_properties')
-        .select('id')
-        .eq('cleaner_id', cleanerId)
-        .eq('property_id', turn.property_id)
-        .maybeSingle(),
-      admin
-        .from('property_cleaners')
-        .select('id')
-        .eq('cleaner_id', cleanerId)
-        .eq('property_id', turn.property_id)
-        .maybeSingle(),
-    ]);
-
-    if (a?.data?.id || b?.data?.id) return { ok: true, turn, mode: 'cleaner' };
+  // Require both recorded turn ownership and current property ownership.
+  if (managerId && turn.manager_id === managerId && turn.property_id) {
+    const { data: property, error } = await admin
+      .from('properties')
+      .select('id')
+      .eq('id', turn.property_id)
+      .eq('manager_id', managerId)
+      .maybeSingle();
+    if (error) throw error;
+    if (property) return { ok: true, turn, mode: 'manager' };
   }
+
+  // Property assignment alone does not grant access to another cleaner's history.
+  if (cleanerId && turn.cleaner_id === cleanerId) return { ok: true, turn, mode: 'cleaner' };
 
   return { ok: false, error: 'Not authorized (turn)' };
 }
@@ -236,7 +212,7 @@ export default async function handler(req, res) {
     if (req.method !== 'GET') return res.status(405).json({ error: 'Method not allowed' });
 
     const turnId = String(req.query.id || req.query.turnId || '').trim();
-    if (!turnId) return res.status(400).json({ error: 'Missing id' });
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(turnId)) return res.status(400).json({ error: 'Invalid turn id' });
 
     // Auth: either manager/cleaner Supabase Bearer token OR cleaner cookie session
     const token = getBearerToken(req);
@@ -286,11 +262,9 @@ if (authz.mode === 'manager') {
 }
 
 
-    // Query strategy:
-    // - If Bearer token is present, read via RLS client
-    // - If cleaner cookie session, use admin AFTER explicit authorization
-    const useRls = !!token;
-    const db = useRls ? createRlsClient(token) : admin;
+    // Server-only reads after explicit identity, ownership and billing checks.
+    const db = admin;
+    res.setHeader('Cache-Control', 'private, no-store');
 
     // Load turn fields needed for message reconstruction
     const { data: turn, error: turnErr } = await db
@@ -333,7 +307,7 @@ if (authz.mode === 'manager') {
     // Load events
     const { data: events, error: evErr } = await db
       .from('turn_events')
-      .select('id, turn_id, event, meta, created_at')
+      .select('id, turn_id, event, created_at')
       .eq('turn_id', turnId)
       .order('created_at', { ascending: true });
 
@@ -359,7 +333,7 @@ if (authz.mode === 'manager') {
         text_translated_lang: null,
 
         at: toIso(e.created_at),
-        meta: e.meta ?? null,
+        meta: null,
         id: e.id ?? null,
       });
     });
