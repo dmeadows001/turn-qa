@@ -1,47 +1,36 @@
 // pages/api/upload-url.js
-import { createClient } from '@supabase/supabase-js';
+import { randomUUID } from 'crypto';
 import { supabaseAdmin as _admin } from '@/lib/supabaseAdmin';
 import { readCleanerSession } from '@/lib/session';
 
 const admin = typeof _admin === 'function' ? _admin() : _admin;
-
-const BUCKET =
-  process.env.NEXT_PUBLIC_SUPABASE_STORAGE_BUCKET ||
-  process.env.SUPABASE_STORAGE_BUCKET ||
-  'photos';
+const BUCKET = process.env.NEXT_PUBLIC_SUPABASE_STORAGE_BUCKET ||
+  process.env.SUPABASE_STORAGE_BUCKET || 'photos';
+const validUuid = value => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
 
 function getBearerToken(req) {
-  const h = req.headers.authorization || '';
-  const m = h.match(/^Bearer\s+(.+)$/i);
+  const m = String(req.headers.authorization || '').match(/^Bearer\s+(.+)$/i);
   return m ? m[1].trim() : null;
 }
-
-function createRlsClient(token) {
-  const url = process.env.NEXT_PUBLIC_SUPABASE_URL || process.env.SUPABASE_URL;
-  const anon = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
-  if (!url || !anon) throw new Error('Missing SUPABASE url/anon key');
-
-  return createClient(url, anon, {
-    auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
-    global: { headers: { Authorization: `Bearer ${token}` } },
-  });
+function sanitizeName(name) {
+  return String(name || 'upload.jpg').trim().replace(/[^\w.\-]+/g, '_')
+    .replace(/^_+|_+$/g, '').replace(/\.{2,}/g, '_').slice(0, 140) || 'upload.jpg';
 }
-
-function sanitizeName(name = '') {
-  const base = String(name).trim() || 'upload.jpg';
-  return base
-    .replace(/[^\w.\-]+/g, '_')
-    .replace(/^_+|_+$/g, '')
-    .slice(0, 140);
-}
-
-function nowIso() {
-  return new Date().toISOString();
-}
-
-function mkId() {
-  if (globalThis.crypto?.randomUUID) return crypto.randomUUID();
-  return `id_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+async function getActor(req) {
+  const token = getBearerToken(req);
+  if (!token) {
+    const session = readCleanerSession(req);
+    return session?.cleaner_id ? { cleanerId: session.cleaner_id } : null;
+  }
+  const { data, error } = await admin.auth.getUser(token);
+  if (error || !data?.user?.id) return null;
+  const [manager, cleaner] = await Promise.all([
+    admin.from('managers').select('id').eq('user_id', data.user.id).maybeSingle(),
+    admin.from('cleaners').select('id').eq('id', data.user.id).maybeSingle(),
+  ]);
+  if (manager.error) throw manager.error;
+  if (cleaner.error) throw cleaner.error;
+  return { managerId: manager.data?.id, cleanerId: cleaner.data?.id };
 }
 
 export default async function handler(req, res) {
@@ -49,110 +38,65 @@ export default async function handler(req, res) {
     res.setHeader('Allow', ['POST']);
     return res.status(405).json({ error: 'Method not allowed' });
   }
-
   try {
     const { turnId, shotId, filename, mime } = req.body || {};
     const tId = String(turnId || req.query.turnId || '').trim();
     const sId = String(shotId || 'misc').trim();
-    const name = sanitizeName(filename || 'upload.jpg');
-
-    if (!tId) return res.status(400).json({ error: 'turnId required' });
-
-    // ✅ Auth: Prefer Bearer; fallback to cleaner cookie session
-    const token = getBearerToken(req);
-
-    if (token) {
-      // ===== Manager / authed-user flow (UNCHANGED) =====
-      const rls = createRlsClient(token);
-
-      // ✅ RLS authorization: caller must be able to read this turn
-      const { data: turn, error: tErr } = await rls
-        .from('turns')
-        .select('id')
-        .eq('id', tId)
-        .maybeSingle();
-
-      if (tErr) throw tErr;
-      if (!turn) return res.status(403).json({ error: 'Not authorized for this turn' });
-    } else {
-      // ===== Cleaner cookie flow (NEW) =====
-      const sess = readCleanerSession(req);
-      const cleanerId = sess?.cleaner_id;
-      if (!cleanerId) {
-        return res.status(401).json({ error: 'Missing Authorization token' });
-      }
-
-      // Load turn (admin, since we have no RLS token)
-      const { data: turnRow, error: tErr } = await admin
-        .from('turns')
-        .select('id, cleaner_id, property_id')
-        .eq('id', tId)
-        .maybeSingle();
-
-      if (tErr) throw tErr;
-      if (!turnRow) return res.status(403).json({ error: 'Not authorized for this turn' });
-
-      // Authorized if:
-      // - cleaner is assigned directly on the turn
-      // OR
-      // - cleaner is assigned to the property (either table)
-      let ok = String(turnRow.cleaner_id || '') === String(cleanerId);
-
-      if (!ok && turnRow.property_id) {
-        const [cpRes, pcRes] = await Promise.all([
-          admin
-            .from('cleaner_properties')
-            .select('id')
-            .eq('cleaner_id', cleanerId)
-            .eq('property_id', turnRow.property_id)
-            .maybeSingle(),
-          admin
-            .from('property_cleaners')
-            .select('id')
-            .eq('cleaner_id', cleanerId)
-            .eq('property_id', turnRow.property_id)
-            .maybeSingle(),
-        ]);
-
-        ok = !!cpRes?.data?.id || !!pcRes?.data?.id;
-      }
-
-      if (!ok) return res.status(403).json({ error: 'Not authorized for this turn' });
+    if (!validUuid(tId) || (sId !== 'misc' && !validUuid(sId))) {
+      return res.status(400).json({ error: 'Invalid turnId or shotId' });
     }
-
-    const key = `turns/${tId}/${sId}/${mkId()}_${name}`.replace(/\/+/g, '/');
-
-    // 1) Supabase signed upload URL (preferred)
+    const actor = await getActor(req);
+    if (!actor) return res.status(401).json({ error: 'Unauthorized' });
+    const { data: turn, error: turnError } = await admin.from('turns')
+      .select('id, property_id, manager_id, cleaner_id, status').eq('id', tId).maybeSingle();
+    if (turnError) throw turnError;
+    if (!turn || !((actor.managerId && actor.managerId === turn.manager_id) ||
+      (actor.cleanerId && actor.cleanerId === turn.cleaner_id))) {
+      return res.status(403).json({ error: 'Not authorized for this turn' });
+    }
+    if (!['in_progress', 'needs_fix'].includes(turn.status)) {
+      return res.status(409).json({ error: 'Turn is not open for uploads' });
+    }
+    // Preserve the existing misc path for uploads without a checklist shot.
+    if (sId !== 'misc') {
+      const { data: shot, error: shotError } = await admin.from('template_shots')
+        .select('template_id').eq('id', sId).maybeSingle();
+      if (shotError) throw shotError;
+      if (!shot) return res.status(403).json({ error: 'Invalid checklist shot' });
+      const { data: template, error: templateError } = await admin.from('property_templates')
+        .select('property_id').eq('id', shot.template_id).maybeSingle();
+      if (templateError) throw templateError;
+      if (!template || !turn.property_id || template.property_id !== turn.property_id) {
+        return res.status(403).json({ error: 'Shot does not belong to this property' });
+      }
+    }
+    const key = `turns/${tId}/${sId}/${randomUUID()}_${sanitizeName(filename)}`;
+    // Recheck ownership and status immediately before issuing upload capability.
+    const { data: current, error: currentError } = await admin.from('turns')
+      .select('manager_id, cleaner_id, property_id, status').eq('id', tId).maybeSingle();
+    if (currentError) throw currentError;
+    if (!current || current.property_id !== turn.property_id ||
+      !((actor.managerId && actor.managerId === current.manager_id) ||
+        (actor.cleanerId && actor.cleanerId === current.cleaner_id)) ||
+      !['in_progress', 'needs_fix'].includes(current.status)) {
+      return res.status(409).json({ error: 'Turn changed; refresh and retry' });
+    }
     let signedUploadUrl = null;
     let uploadToken = null;
-
     try {
-      const { data, error } = await admin.storage.from(BUCKET).createSignedUploadUrl(key);
+      const { data, error } = await admin.storage.from(BUCKET).createSignedUploadUrl(key, { upsert: false });
       if (!error) {
         signedUploadUrl = data?.signedUrl || null;
         uploadToken = data?.token || null;
-      } else {
-        console.error('[upload-url] createSignedUploadUrl error:', error.message || error);
-      }
-    } catch (e) {
-      console.error('[upload-url] createSignedUploadUrl exception:', e?.message || e);
+      } else console.error('[upload-url] createSignedUploadUrl error:', error.message || error);
+    } catch (error) {
+      console.error('[upload-url] createSignedUploadUrl exception:', error?.message);
     }
-
-    // 2) Proxy fallback (unchanged)
     const uploadUrl = `/api/upload-proxy?path=${encodeURIComponent(key)}&bucket=${encodeURIComponent(BUCKET)}`;
-
-    return res.json({
-      ok: true,
-      bucket: BUCKET,
-      path: key,
-      mime: mime || 'image/jpeg',
-      uploadUrl,
-      signedUploadUrl,
-      token: uploadToken,
-      created_at: nowIso(),
-    });
-  } catch (e) {
-    console.error('[upload-url] fatal error', e?.message || e);
-    return res.status(500).json({ error: e?.message || 'upload-url failed' });
+    return res.json({ ok: true, bucket: BUCKET, path: key, mime: mime || 'image/jpeg',
+      uploadUrl, signedUploadUrl, token: uploadToken, created_at: new Date().toISOString() });
+  } catch (error) {
+    console.error('[upload-url] fatal error', error?.message || error);
+    return res.status(500).json({ error: 'Unable to authorize photo upload' });
   }
 }
