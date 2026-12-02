@@ -58,16 +58,11 @@ async function changeRefs(shotId, managerId, path, add) {
     if (add && refs.includes(path)) return { refs };
     if (!add && !refs.includes(path)) return { missing: true };
     const next = add ? [...refs, path] : refs.filter(p => p !== path);
-    // reference_paths is a PostgreSQL array or JSON array; use the actual
-    // column type's textual equality representation via the filter below.
+    // JSONB equality provides an optimistic compare-and-swap.
     let query = admin.from('template_shots').update({ reference_paths: next })
       .eq('id', shotId).eq('template_id', shot.template_id);
     if (old === null) query = query.is('reference_paths', null);
-    else {
-      // PostgREST accepts PostgreSQL array literals for array columns.
-      const literal = '{' + old.map(v => '"' + String(v).replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"').join(',') + '}';
-      query = query.eq('reference_paths', literal);
-    }
+    else query = query.eq('reference_paths', JSON.stringify(old));
     const { data, error } = await query.select('reference_paths').maybeSingle();
     if (error) throw error;
     if (data) return { refs: data.reference_paths || [] };
