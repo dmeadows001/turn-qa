@@ -621,103 +621,63 @@ export default function TemplateBuilder() {
     }
   }
 
-  // reference photos: add
+  // Reference photo mutations are authorized by the server.
+  async function referenceAction(action, shotId, extra = {}) {
+    const token = await getAccessToken();
+    if (!token) throw new Error('Please sign in again.');
+    const response = await fetch('/api/reference-photo', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      credentials: 'include',
+      body: JSON.stringify({ action, shotId, ...extra }),
+    });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok || !result.ok) throw new Error(result.error || 'Reference photo request failed');
+    return result;
+  }
+
   async function handleRefFileChange(shot, event) {
     const file = event.target.files?.[0];
     if (!file) return;
-
     try {
       setMsg('');
-
-      const safeName = file.name.replace(/[^\w.\-]/g, '_');
-      const path = `refs/${shot.id}/${Date.now()}-${safeName}`;
-
-      const { error: uploadErr } = await supabase
-        .storage
-        .from('photos')
-        .upload(path, file, {
-          cacheControl: '3600',
-          upsert: false,
-        });
+      const { bucket, original, thumbnail } = await referenceAction('authorize', shot.id, { filename: file.name });
+      const { error: uploadErr } = await supabase.storage.from(bucket)
+        .uploadToSignedUrl(original.path, original.token, file, { cacheControl: '3600', contentType: file.type || 'application/octet-stream', upsert: false });
       if (uploadErr) throw uploadErr;
-
-      // Generate and store a lightweight thumbnail.
-      // This is best-effort: failure must not prevent the original upload.
-      try {
-        const thumbnail = await createReferenceThumbnail(file);
-        const thumbPath = `ref-thumbs/${shot.id}/${path.split('/').pop()}`;
-      
-        const { error: thumbErr } = await supabase
-          .storage
-          .from('photos')
-          .upload(thumbPath, thumbnail, {
-            contentType: 'image/jpeg',
-            cacheControl: '3600',
-            upsert: false,
-          });
-      
-        if (thumbErr) {
-          console.warn('Reference thumbnail upload failed:', thumbErr);
+      if (thumbnail) {
+        try {
+          const blob = await createReferenceThumbnail(file);
+          const { error } = await supabase.storage.from(bucket)
+            .uploadToSignedUrl(thumbnail.path, thumbnail.token, blob, { contentType: 'image/jpeg', cacheControl: '3600', upsert: false });
+          if (error) throw error;
+        } catch (error) {
+          console.warn('Reference thumbnail upload failed:', error);
         }
-      } catch (thumbError) {
-        console.warn('Reference thumbnail generation failed:', thumbError);
       }
-
-      const existing = Array.isArray(shot.reference_paths)
-        ? shot.reference_paths
-        : [];
-      const nextRefs = [...existing, path];
-
-      const { error: dbErr } = await supabase
-        .from('template_shots')
-        .update({ reference_paths: nextRefs })
-        .eq('id', shot.id);
-      if (dbErr) throw dbErr;
-
-      setShots((prev) =>
-        prev.map((s) => (s.id === shot.id ? { ...s, reference_paths: nextRefs } : s))
-      );
-
+      const result = await referenceAction('register', shot.id, { path: original.path });
+      setShots(prev => prev.map(s => s.id === shot.id ? { ...s, reference_paths: result.reference_paths } : s));
       setMsg('Reference photo added.');
       setTimeout(() => setMsg(''), 1200);
     } catch (e) {
       console.error(e);
       setMsg(e.message || 'Failed to add reference photo');
     } finally {
-      if (event?.target) {
-        event.target.value = '';
-      }
+      if (event?.target) event.target.value = '';
     }
   }
 
-  // reference photos: delete single
   async function handleDeleteRefPhoto(shotId, pathToRemove) {
     try {
-      const shot = shots.find((s) => s.id === shotId);
-      if (!shot) return;
-
-      const existing = Array.isArray(shot.reference_paths)
-        ? shot.reference_paths
-        : [];
-      const nextRefs = existing.filter((p) => p !== pathToRemove);
-
-      setShots((prev) =>
-        prev.map((s) =>
-          s.id === shotId ? { ...s, reference_paths: nextRefs } : s
-        )
-      );
-
-      const { error } = await supabase
-        .from('template_shots')
-        .update({ reference_paths: nextRefs })
-        .eq('id', shotId);
-      if (error) throw error;
-
-      try {
-        await supabase.storage.from('photos').remove([pathToRemove]);
-      } catch {
-        // ignore
-      }
+      const result = await referenceAction('delete', shotId, { path: pathToRemove });
+      setShots(prev => prev.map(s => s.id === shotId ? { ...s, reference_paths: result.reference_paths } : s));
+      requestedThumbsRef.current.delete(pathToRemove);
+      setThumbByPath(prev => {
+        const next = { ...prev };
+        delete next[pathToRemove];
+        return next;
+      });
+      setMsg(result.storageCleanupPending ? 'Reference removed; storage cleanup pending.' : 'Reference photo deleted.');
     } catch (e) {
       console.error(e);
       setMsg(e.message || 'Failed to delete reference photo');
