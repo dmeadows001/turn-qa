@@ -892,7 +892,7 @@ export default function TemplateBuilder() {
               No photo requests yet. Choose an area, describe the photo, and tap “Add photo request” above.
             </div>
           ) : (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
               {shots.map((s, idx) => {
                 const refCount = Array.isArray(s.reference_paths)
                   ? s.reference_paths.length
@@ -909,10 +909,11 @@ export default function TemplateBuilder() {
                     onDragOver={(e) => e.preventDefault()}
                     onDrop={() => handleRowDrop(s.id)}
                     style={{
-                      background: isDragging ? '#020617' : '#0b1220',
-                      border: '1px solid #334155',
-                      borderRadius: 12,
-                      padding: 14,
+                      background: isDragging ? '#142033' : '#17263a',
+                      border: '2px solid #405b78',
+                      borderLeft: '5px solid #38bdf8',
+                      borderRadius: 14,
+                      padding: 16,
                       minWidth: 0,
                       opacity: isDragging ? 0.85 : 1,
                     }}
@@ -921,8 +922,9 @@ export default function TemplateBuilder() {
                       <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, flex: '1 1 180px' }}>
                         <span draggable onDragStart={() => handleDragStart(s.id)} onDragEnd={handleDragEnd} title="Drag to reorder" style={{ cursor: 'grab', color: '#94a3b8', fontSize: 22, touchAction: 'none', flexShrink: 0 }}>⋮⋮</span>
                         <div style={{ minWidth: 0 }}>
-                          <div style={{ fontWeight: 700, color: '#e2e8f0', overflowWrap: 'anywhere' }}>{areaName} — {s.label || 'Unnamed photo request'}</div>
-                          <div style={{ ...ui.subtle, marginTop: 4 }}>{s.min_count || 1} required photo{(s.min_count || 1) === 1 ? '' : 's'} · {refCount} reference photo{refCount === 1 ? '' : 's'}{busy ? ' · Photo pending' : ''}</div>
+                          <div style={{ fontSize: 12, fontWeight: 700, letterSpacing: '0.04em', color: '#93c5fd', marginBottom: 5 }}>PHOTO SECTION {idx + 1} OF {shots.length}</div>
+                          <div style={{ fontSize: 20, lineHeight: 1.3, fontWeight: 700, color: '#f1f5f9', overflowWrap: 'anywhere' }}>{areaName} — {s.label || 'Unnamed photo request'}</div>
+                          <div style={{ ...ui.subtle, color: '#cbd5e1', marginTop: 6 }}>{s.min_count || 1} required photo{(s.min_count || 1) === 1 ? '' : 's'} · {refCount} reference photo{refCount === 1 ? '' : 's'}{busy ? ' · Photo pending' : ''}</div>
                         </div>
                       </div>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
@@ -992,8 +994,10 @@ export default function TemplateBuilder() {
                     <div
                       style={{
                         marginTop: 16,
-                        paddingTop: 14,
-                        borderTop: '1px solid #1f2937',
+                        padding: 14,
+                        border: '1px solid #405b78',
+                        borderRadius: 12,
+                        background: '#0d1929',
                         minWidth: 0,
                       }}
                     >
@@ -1119,7 +1123,7 @@ export default function TemplateBuilder() {
                       style={{
                         marginTop: 16,
                         paddingTop: 12,
-                        borderTop: '1px solid #1f2937',
+                        borderTop: '1px solid #405b78',
                         display: 'flex',
                         justifyContent: 'flex-end',
                       }}
