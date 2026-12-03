@@ -79,6 +79,19 @@ function getMinCount(s) {
   return Number.isFinite(n) ? n : 1;
 }
 
+// Display the checklist area and request together without changing stored labels.
+function getSectionHeading(shot) {
+  const key = String(shot?.area_key || '').trim();
+  const label = String(shot?.label || '').trim();
+  if (!key || key === 'existing_uploads' || shot?.shot_id === '__extras__') return label || 'Photo';
+  const area = key.replace(/[_-]+/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
+  // Legacy/default labels already include their area; avoid duplicating it.
+  if (/^fallback-|^default-/.test(String(shot?.shot_id || ''))) return label || area;
+  const prefix = label.split(/\s+[-–—]\s+/)[0];
+  if (prefix.toLowerCase() === area.toLowerCase()) return label;
+  return label ? `${area} — ${label}` : area;
+}
+
 export default function Capture() {
   const { query } = useRouter();
   const turnId = typeof query.id === 'string' ? query.id : '';
@@ -1915,7 +1928,7 @@ export default function Capture() {
             // Normalize area key and label for AI summaries
             const areaKey = String(s.area_key || s.shot_id || '').toLowerCase();
             const areaIssues = scanIssuesByArea[areaKey] || [];
-            const areaLabel = s.label || s.area_key || 'This area';
+            const areaLabel = getSectionHeading(s);
             // Reference listing photos for this shot (optional)
             const referencePaths = Array.isArray(s.reference_paths) ? s.reference_paths : [];
 
@@ -1946,7 +1959,7 @@ export default function Capture() {
                       PHOTO SECTION {sectionIndex + 1} OF {renderShots.length}
                     </div>
                     <div style={{ fontSize: 22, lineHeight: 1.2, fontWeight: 800, color: '#f8fafc' }}>
-                      {s.label}
+                      {areaLabel}
                     </div>
                     {s.notes ? <div style={{ ...smallMeta, marginTop: 5 }}>{s.notes}</div> : null}
                     <div style={{
@@ -1960,7 +1973,7 @@ export default function Capture() {
                   <ThemedButton
                     kind="secondary"
                     onClick={() => openPicker(s.shot_id)}
-                    ariaLabel={`Add photo for ${s.label}`}
+                    ariaLabel={`Add photo for ${areaLabel}`}
                   >
                     ➕ Add photo
                   </ThemedButton>
