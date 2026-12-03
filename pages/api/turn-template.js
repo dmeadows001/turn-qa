@@ -77,9 +77,9 @@ export default async function handler(req, res) {
     let shots = [];
     if (tpl) {
       const { data: rawShots, error: sErr } = await db.from('template_shots')
-        .select('id, label, required, min_count, area_key, notes, rules_text, reference_paths, created_at, sort_order')
+        .select('id, label, required, min_count, area_key, notes, rules_text, reference_paths, created_at, sort_index')
         .eq('template_id', tpl.id)
-        .order('sort_order', { ascending: true, nullsFirst: false })
+        .order('sort_index', { ascending: true, nullsFirst: true })
         .order('created_at', { ascending: true })
         .order('id', { ascending: true });
       if (sErr) throw sErr;
@@ -87,7 +87,7 @@ export default async function handler(req, res) {
         shot_id: s.id,
         area_key: s.area_key || 'general',
         label: s.label || 'Photo',
-        sort_order: s.sort_order,
+        sort_order: s.sort_index,
         min_count: Number.isFinite(s.min_count) ? s.min_count : s.required ? 1 : 1,
         notes: s.notes || '',
         rules_text: s.rules_text || '',
