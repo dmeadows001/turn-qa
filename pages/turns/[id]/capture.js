@@ -92,7 +92,12 @@ function getSectionHeading(shot) {
   return label ? `${area} — ${label}` : area;
 }
 
-export default function Capture() {
+export default function CapturePage() {
+  const { query } = useRouter();
+  return <Capture key={typeof query.id === 'string' ? query.id : 'loading'} />;
+}
+
+function Capture() {
   const { query } = useRouter();
   const turnId = typeof query.id === 'string' ? query.id : '';
   const tab = typeof query.tab === 'string' ? query.tab : 'capture'; // 'needs-fix' when coming from SMS
@@ -112,31 +117,42 @@ export default function Capture() {
     window.__CAPTURE_DEBUG__.isFixMode = isFixMode;
   }
 
+  // Verify access before mounting the capture workflow.
+  const [access, setAccess] = useState({ id: '', status: 'loading' });
+  const accessStatus = access.id === turnId ? access.status : 'loading';
   useEffect(() => {
     if (!turnId) return;
-    if (tab === 'needs-fix') return; // allow fix flow to use this page
+    const controller = new AbortController();
+    let cancelled = false;
+    setAccess({ id: turnId, status: 'loading' });
     (async () => {
       try {
-        const r = await fetch(`/api/get-turn?id=${turnId}`);
-        if (!r.ok) return;
-        const j = await r.json().catch(() => ({}));
-        const t = j && (j.turn || null);
-        if (t && t.status === 'in_progress') {
-          // If launcher initiated this visit, do NOT bounce (prevents loop).
-          try {
-            const sp = new URLSearchParams(window.location.search);
-            if (sp.get('from') === 'capture') return;
-          } catch {}
-          let dest = `/capture?turn=${encodeURIComponent(turnId)}`;
-          try {
-            const sp = new URLSearchParams(window.location.search);
-            if (sp.get('debug') === '1') dest += '&debug=1';
-          } catch {}
-          try { console.log('[TurnQA][capture] guard redirect ->', dest); } catch {}
-          window.location.replace(dest);
+        const r = await fetch(`/api/get-turn?id=${encodeURIComponent(turnId)}`, {
+          headers: authHeaders(), cache: 'no-store', signal: controller.signal,
+        });
+        if (cancelled) return;
+        if (!r.ok) {
+          setAccess({ id: turnId, status: r.status === 401 ? 'signin' : [403, 404].includes(r.status) ? 'denied' : 'error' });
+          return;
         }
-      } catch {}
+        const j = await r.json();
+        if (cancelled) return;
+        if (!j.turn || j.turn.id !== turnId) {
+          setAccess({ id: turnId, status: 'error' });
+          return;
+        }
+        if (!isFixMode && j.turn.status === 'in_progress' && new URLSearchParams(window.location.search).get('from') !== 'capture') {
+          let dest = `/capture?turn=${encodeURIComponent(turnId)}`;
+          if (new URLSearchParams(window.location.search).get('debug') === '1') dest += '&debug=1';
+          window.location.replace(dest);
+          return;
+        }
+        setAccess({ id: turnId, status: 'allowed' });
+      } catch {
+        if (!cancelled) setAccess({ id: turnId, status: 'error' });
+      }
     })();
+    return () => { cancelled = true; controller.abort(); };
   }, [turnId, tab]);
 
   // -------- State --------
@@ -721,11 +737,15 @@ export default function Capture() {
   // --- Load existing photos for this turn (ensures we only bucket into *visible* shots) ---
   useEffect(() => {
     async function loadExisting() {
-      if (!turnId || !Array.isArray(shots)) return;
+      if (!turnId || accessStatus !== 'allowed' || !Array.isArray(shots)) return;
       try {
         const r = await fetch(`/api/list-turn-photos?id=${turnId}`, {
           headers: { ...authHeaders() }, // ✅ optional Bearer token (managers)
         });
+        if (!r.ok) {
+          setAccess({ id: turnId, status: r.status === 401 ? 'signin' : [403, 404].includes(r.status) ? 'denied' : 'error' });
+          return;
+        }
         const j = await r.json();
         const items = Array.isArray(j.photos) ? j.photos : [];
 
@@ -819,15 +839,23 @@ export default function Capture() {
       }
     }
     loadExisting();
-  }, [turnId, shots]);
+  }, [turnId, shots, accessStatus]);
 
   // -------- Load template (required shots) --------
   useEffect(() => {
+    let cancelled = false;
     async function loadTemplate() {
-      if (!turnId) return;
+      if (!turnId || accessStatus !== 'allowed') return;
       try {
-        const r = await fetch(`/api/turn-template?turnId=${turnId}`);
+        const r = await fetch(`/api/turn-template?turnId=${turnId}`, { headers: authHeaders(), cache: 'no-store' });
+        if (cancelled) return;
+        if (!r.ok) {
+          setAccess({ id: turnId, status: r.status === 401 ? 'signin' : [403, 404].includes(r.status) ? 'denied' : 'error' });
+          return;
+        }
         const json = await r.json();
+        if (cancelled) return;
+        if (!Array.isArray(json.shots)) throw new Error("Invalid checklist response");
 
         let nextShots = [];
         if (Array.isArray(json.shots) && json.shots.length) {
@@ -868,29 +896,16 @@ export default function Capture() {
           window.__CAPTURE_DEBUG__.shots = nextShots;
         }
       } catch {
-        const nextShots = (DEFAULT_SHOTS && DEFAULT_SHOTS.length)
-          ? DEFAULT_SHOTS
-          : [{
-              shot_id: '__extras__',
-              area_key: 'existing_uploads',
-              label: 'Additional uploads',
-              min_count: 0,
-              notes: 'Previously uploaded',
-              rules_text: ''
-            }];
-        setShots(nextShots);
-        if (typeof window !== 'undefined') {
-          window.__CAPTURE_DEBUG__ = window.__CAPTURE_DEBUG__ || {};
-          window.__CAPTURE_DEBUG__.shots = nextShots;
-        }
+        if (!cancelled) setAccess({ id: turnId, status: 'error' });
       }
     }
     loadTemplate();
-  }, [turnId]);
+    return () => { cancelled = true; };
+  }, [turnId, accessStatus]);
 
   // --- Fetch needs-fix notes (overall + per-photo) for the banner ---
   useEffect(() => {
-    if (!turnId) return;
+    if (!turnId || accessStatus !== 'allowed') return;
     (async () => {
       try {
         const r = await fetch(`/api/turns/${turnId}/notes`);
@@ -907,12 +922,12 @@ export default function Capture() {
         setFixNotes({ byPath, overall: String(overall || ''), count: Object.keys(byPath).length });
       } catch {}
     })();
-  }, [turnId]);
+  }, [turnId, accessStatus]);
 
   // Active findings are the ONLY source of outstanding correction tasks.
   // The older /notes endpoint may include historical notes and must not drive this UI.
   useEffect(() => {
-    if (!turnId || !isFixMode) return;
+    if (!turnId || accessStatus !== 'allowed' || !isFixMode) return;
     let cancelled = false;
     setTasksLoading(true);
     setTasksError('');
@@ -951,18 +966,18 @@ export default function Capture() {
       }
     })();
     return () => { cancelled = true; };
-  }, [turnId, isFixMode]);
+  }, [turnId, isFixMode, accessStatus]);
 
   // Show Getting Started modal (only if user hasn't dismissed it before)
   useEffect(() => {
-    if (!turnId) return;
+    if (!turnId || accessStatus !== 'allowed') return;
     if (typeof window === 'undefined') return;
 
     const already = safeGetLS(gettingStartedKey) === '1';
     if (!already) {
       setShowGettingStarted(true);
     }
-  }, [turnId, gettingStartedKey]);
+  }, [turnId, gettingStartedKey, accessStatus]);
 
   // -------- Add files (quality + upload to Storage) --------
 
@@ -1589,11 +1604,28 @@ export default function Capture() {
     catch { return false; }
   })();
 
-  if (!turnId) {
+  if (!turnId || accessStatus !== 'allowed' || !Array.isArray(shots)) {
+    const denied = accessStatus === 'denied';
+    const signin = accessStatus === 'signin';
+    const failed = accessStatus === 'error';
+    const blocked = denied || signin || failed;
     return (
       <ChromeDark title="Start Taking Photos" headerAction={<CleanerMenu />}>
         <section style={ui.sectionGrid}>
-          <div style={ui.card}>Loading…</div>
+          <div style={{ ...ui.card, textAlign: 'center', padding: 32 }}>
+            <h2 style={{ color: denied ? '#f87171' : '#e5e7eb' }}>
+              {denied ? 'Access denied' : signin ? 'Sign in required' : failed ? 'Unable to load turnover' : 'Loading…'}
+            </h2>
+            {blocked && <>
+              <p style={{ color: '#cbd5e1' }}>
+                {denied ? 'You are not authorized to access this turnover.' : signin ? 'Please verify your phone to continue.' : 'Please try again. Your checklist could not be loaded.'}
+              </p>
+              {failed && <ThemedButton onClick={() => window.location.reload()}>Try again</ThemedButton>}
+              <div style={{ marginTop: 12 }}>
+                <ThemedButton onClick={() => { window.location.href = '/cleaner/turns'; }}>Return to My Turns</ThemedButton>
+              </div>
+            </>}
+          </div>
         </section>
       </ChromeDark>
     );
