@@ -2154,14 +2154,24 @@ export default function Capture() {
                       >
                         <div style={{ position:'relative', marginBottom:8, height:160 }}>
                           {thumb ? (
-                            <img
-                              src={thumb}
-                              alt={f.name}
-                              loading="lazy"
-                              decoding="async"
-                              style={{ width:'100%', height:160, objectFit:'cover', borderRadius:8 }}
-                              draggable={false}
-                            />
+                            <button
+                              type="button"
+                              aria-label={`View ${f.name}`}
+                              onClick={() => {
+                                if (f.preview) window.open(f.preview, '_blank');
+                                else openSignedPath(f.url);
+                              }}
+                              style={{ display:'block', width:'100%', height:160, padding:0, border:0, borderRadius:8, background:'transparent', cursor:'pointer' }}
+                            >
+                              <img
+                                src={thumb}
+                                alt={f.name}
+                                loading="lazy"
+                                decoding="async"
+                                style={{ display:'block', width:'100%', height:160, objectFit:'cover', borderRadius:8 }}
+                                draggable={false}
+                              />
+                            </button>
                           ) : (
                             <div style={{ width:'100%', height:160, borderRadius:8, background:'#0f172a' }} />
                           )}
